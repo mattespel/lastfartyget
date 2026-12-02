@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Globe</title>
+<style>
+html,body{margin:0;height:100%;background:#04070d;overflow:hidden}
+#geo{position:fixed;inset:0;touch-action:none;-webkit-user-select:none;user-select:none}
+#geo canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
+#err{position:fixed;left:0;right:0;top:0;padding:14px 18px;color:#eef3f6;font:1rem system-ui,sans-serif;pointer-events:none}
+</style>
+</head>
+<body>
+<div id="geo"></div>
+<div id="err"></div>
+ 
+<script src="three.min.js"></script>
+<script>
+(function(){
+'use strict';
+ 
+/* ---------- Settings ---------- */
+var R = Math.PI / 180;
+var MINZ = 1.15, MAXZ = 8, DEFZ = 4.3;     // camera distance limits and start distance
+var MAXTILT = 1.55;                        // max latitude tilt (radians)
+var MAXDPR = 2;                            // cap on device pixel ratio
+var START = { lat: 50, lon: 15 };          // initial view (roughly Europe)
+var TEXTURE_SRC = 'earth.avif';            // fallback texture
+var TEXTURE_MONTHLY = true;                // use earth_MM.avif for the current month
+var TEXTURE_DIR = 'assets/textures/';
+ 
+/* ---------- Helpers ---------- */
+function clamp(x, lo, hi){ return Math.max(lo, Math.min(hi, x)); }
+function clampZ(z){ return clamp(z, MINZ, MAXZ); }
+function textureList(){
+  var m = ('0' + (new Date().getMonth() + 1)).slice(-2);
+  return TEXTURE_MONTHLY ? [TEXTURE_DIR + 'earth_' + m + '.avif', TEXTURE_SRC] : [TEXTURE_SRC];
+}
+ 
+if(!window.THREE){
+  document.getElementById('err').textContent = 'three.min.js not found or did not define THREE (use a classic build, e.g. r128).';
+  return;
+}
+ 
+/* ---------- Scene ---------- */
+var host = document.getElementById('geo');
+var ren = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+ren.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAXDPR));
+var cv = ren.domElement;
+cv.style.opacity = 0;
+host.appendChild(cv);
+ 
+var scene = new THREE.Scene();
+var cam = new THREE.PerspectiveCamera(35, 1, 0.05, 100);
+cam.position.z = DEFZ;
+ 
+var mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+var globe = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), mat);
+globe.rotation.x = START.lat * R;
+globe.rotation.y = -Math.PI / 2 - START.lon * R;
+scene.add(globe);
+ 
+/* ---------- Render loop (only runs while something is moving) ---------- */
+var camZ = DEFZ, dragRot = null, keep = 0, raf = 0;
+ 
+function frame(){
+  raf = 0;
+  var busy = keep > 0; if(busy) keep--;
+ 
+  if(dragRot){
+    var dx = dragRot.y - globe.rotation.y, dy = dragRot.x - globe.rotation.x;
+    globe.rotation.y += dx * 0.33;
+    globe.rotation.x += dy * 0.33;
+    if(Math.abs(dx) + Math.abs(dy) < 0.001){
+      globe.rotation.y = dragRot.y; globe.rotation.x = dragRot.x; dragRot = null;
+    } else busy = true;
+  }
+ 
+  var dz = camZ - cam.position.z;
+  if(Math.abs(dz) > 0.0005){ cam.position.z += dz * 0.15; busy = true; }
+ 
+  ren.render(scene, cam);
+  if(busy) raf = requestAnimationFrame(frame);
+}
+function kick(){ keep = 2; if(!raf) raf = requestAnimationFrame(frame); }
+ 
+/* ---------- Texture (this month's, falling back to the default) ---------- */
+function loadTex(i){
+  i = i || 0;
+  var list = textureList();
+  new THREE.TextureLoader().load(list[i], function(t){
+    t.generateMipmaps = false;
+    t.minFilter = THREE.LinearFilter;
+    t.anisotropy = ren.capabilities.getMaxAnisotropy();
+    mat.map = t; mat.needsUpdate = true;
+    cv.style.transition = 'opacity .25s'; cv.style.opacity = 1;
+    kick();
+  }, undefined, function(){
+    if(i + 1 < list.length) return loadTex(i + 1);
+    mat.color.set(0x9fc3d6); cv.style.opacity = 1; kick();
+    document.getElementById('err').textContent = 'Could not load any globe texture (' + list.join(', ') + ').';
+  });
+}
+loadTex();
+ 
+/* ---------- Controls: drag to rotate, pinch / wheel to zoom ---------- */
+var pts = {}, down = null, pinch = null;
+ 
+function pinchDist(){
+  var k = Object.keys(pts), a = pts[k[0]], b = pts[k[1]];
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+ 
+cv.addEventListener('pointerdown', function(e){
+  cv.setPointerCapture(e.pointerId);
+  pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+  if(Object.keys(pts).length >= 2){ pinch = { d: pinchDist(), z: camZ }; down = null; return; }
+  dragRot = { x: globe.rotation.x, y: globe.rotation.y };
+  down = { lx: e.clientX, ly: e.clientY };
+  cv.style.cursor = 'grabbing';
+});
+ 
+cv.addEventListener('pointermove', function(e){
+  if(pts[e.pointerId]) pts[e.pointerId] = { x: e.clientX, y: e.clientY };
+  if(pinch && Object.keys(pts).length >= 2){
+    camZ = clampZ(1 + (pinch.z - 1) * pinch.d / pinchDist()); kick(); return;
+  }
+  if(!down) return;
+  var k = 0.0055 * (camZ - 1) / 3.2;   // slower rotation when zoomed in
+  if(!dragRot) dragRot = { x: globe.rotation.x, y: globe.rotation.y };
+  dragRot.y += (e.clientX - down.lx) * k;
+  dragRot.x = clamp(dragRot.x + (e.clientY - down.ly) * k, -MAXTILT, MAXTILT);
+  down.lx = e.clientX; down.ly = e.clientY;
+  kick();
+});
+ 
+function release(e){
+  delete pts[e.pointerId];
+  down = null;
+  if(!Object.keys(pts).length) pinch = null;
+  cv.style.cursor = 'grab';
+}
+cv.addEventListener('pointerup', release);
+cv.addEventListener('pointercancel', release);
+ 
+cv.addEventListener('wheel', function(e){
+  e.preventDefault();
+  camZ = clampZ(1 + (camZ - 1) * (1 + e.deltaY * 0.001)); kick();
+}, { passive: false });
+ 
+/* ---------- Resize ---------- */
+function size(){
+  var w = host.clientWidth, h = host.clientHeight;
+  if(w && h){ ren.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); kick(); }
+}
+window.addEventListener('resize', size);
+size();
+})();
+</script>
+</body>
+</html>
+ 
