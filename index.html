@@ -3,46 +3,72 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Globe</title>
+<title>Shipping Simulator</title>
 <style>
 html,body{margin:0;height:100%;background:#04070d;overflow:hidden}
 #geo{position:fixed;inset:0;touch-action:none;-webkit-user-select:none;user-select:none}
 #geo canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
 #err{position:fixed;left:0;right:0;top:0;padding:14px 18px;color:#eef3f6;font:1rem system-ui,sans-serif;pointer-events:none}
+
+/* Markers drawn over the globe (positioned from JS) */
+.mark{position:fixed;left:0;top:0;display:none;pointer-events:none;will-change:transform}
+#ship{font-size:26px;line-height:1;font-family:"Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif;filter:drop-shadow(0 1px 2px rgba(0,0,0,.7))}
+#dest{width:14px;height:14px;box-sizing:border-box;border:2px solid #ffd24a;border-radius:50%}
+
+/* Date and time, top right */
+#hud{position:fixed;top:0;right:0;text-align:right;color:#eef3f6;font:600 1rem/1.35 system-ui,sans-serif;
+  font-variant-numeric:tabular-nums;text-shadow:0 1px 3px rgba(0,0,0,.85);pointer-events:none;
+  padding:calc(env(safe-area-inset-top,0px) + 12px) calc(env(safe-area-inset-right,0px) + 16px) 0 0}
+#hud small{display:block;font-weight:400;font-size:.8rem;opacity:.75}
 </style>
 </head>
 <body>
 <div id="geo"></div>
+<div id="ship" class="mark">🚢</div>
+<div id="dest" class="mark"></div>
+<div id="hud"><span id="clock"></span><small id="status"></small></div>
 <div id="err"></div>
- 
+
 <script src="three.min.js"></script>
 <script>
 (function(){
 'use strict';
- 
+
 /* ---------- Settings ---------- */
 var R = Math.PI / 180;
 var MINZ = 1.15, MAXZ = 8, DEFZ = 4.3;     // camera distance limits and start distance
 var MAXTILT = 1.55;                        // max latitude tilt (radians)
 var MAXDPR = 2;                            // cap on device pixel ratio
-var START = { lat: 50, lon: 15 };          // initial view (roughly Europe)
-var TEXTURE_SRC = 'earth.avif';            // fallback texture
-var TEXTURE_MONTHLY = true;                // use earth_MM.avif for the current month
-var TEXTURE_DIR = 'assets/textures/';
- 
+var TEXTURE_DIR = 'assets/textures/';      // earth_01.avif ... earth_12.avif
+
+var EARTH_KM = 6371;
+var SHIP_START = { lat: 58.6, lon: 20.2 }; // Baltic Sea, east of Gotland
+var SPEED_KN = 20;                         // typical container ship cruising speed
+var SPEED_KMH = SPEED_KN * 1.852;
+var TIME_SCALE = 6 * 3600;                 // 1 real second = 6 game hours (so a day passes every 4 s)
+var SAVE_KEY = 'shipSim.save.v1';
+var LINE_N = 64, LINE_R = 1.003;           // course line resolution and height above the surface
+
 /* ---------- Helpers ---------- */
 function clamp(x, lo, hi){ return Math.max(lo, Math.min(hi, x)); }
 function clampZ(z){ return clamp(z, MINZ, MAXZ); }
-function textureList(){
-  var m = ('0' + (new Date().getMonth() + 1)).slice(-2);
-  return TEXTURE_MONTHLY ? [TEXTURE_DIR + 'earth_' + m + '.avif', TEXTURE_SRC] : [TEXTURE_SRC];
+function pad2(n){ return ('0' + n).slice(-2); }
+function monthFile(m){ return TEXTURE_DIR + 'earth_' + pad2(m + 1) + '.avif'; }
+
+/* lat/lon (degrees) <-> unit vector in the globe's own coordinates (matches SphereGeometry's UV layout) */
+function toVec(lat, lon){
+  var la = lat * R, lo = lon * R;
+  return new THREE.Vector3(Math.cos(la) * Math.cos(lo), Math.sin(la), -Math.cos(la) * Math.sin(lo));
 }
- 
+function toLatLon(v){
+  return { lat: Math.asin(clamp(v.y, -1, 1)) / R, lon: Math.atan2(-v.z, v.x) / R };
+}
+
 if(!window.THREE){
   document.getElementById('err').textContent = 'three.min.js not found or did not define THREE (use a classic build, e.g. r128).';
   return;
 }
- 
+
 /* ---------- Scene ---------- */
 var host = document.getElementById('geo');
 var ren = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -50,24 +76,154 @@ ren.setPixelRatio(Math.min(window.devicePixelRatio || 1, MAXDPR));
 var cv = ren.domElement;
 cv.style.opacity = 0;
 host.appendChild(cv);
- 
+
 var scene = new THREE.Scene();
 var cam = new THREE.PerspectiveCamera(35, 1, 0.05, 100);
 cam.position.z = DEFZ;
- 
+
 var mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 var globe = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), mat);
-globe.rotation.x = START.lat * R;
-globe.rotation.y = -Math.PI / 2 - START.lon * R;
 scene.add(globe);
- 
+
+/* Course line (great circle from ship to destination), lives in globe space */
+var linePos = new Float32Array((LINE_N + 1) * 3);
+var lineGeo = new THREE.BufferGeometry();
+lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
+var line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0xffd24a, transparent: true, opacity: 0.85 }));
+line.frustumCulled = false;
+line.visible = false;
+globe.add(line);
+
+/* ---------- Game state: ship position, course, game clock ---------- */
+function loadSave(){
+  try{
+    var s = JSON.parse(localStorage.getItem(SAVE_KEY));
+    if(s && Number.isFinite(s.lat) && Number.isFinite(s.lon) && Number.isFinite(s.time) &&
+       Math.abs(s.lat) <= 90 && Math.abs(s.lon) <= 180) return s;
+  }catch(e){}
+  return null;
+}
+function save(){
+  try{
+    var p = toLatLon(shipV);
+    localStorage.setItem(SAVE_KEY, JSON.stringify({ lat: p.lat, lon: p.lon, time: gameTime }));
+  }catch(e){}
+}
+
+var saved = loadSave();
+var startPos = saved || SHIP_START;
+var shipV = toVec(startPos.lat, startPos.lon);   // ship position (unit vector)
+var dest = null;                                 // destination (unit vector) or null while at anchor
+var gameTime = saved ? saved.time : Date.now();  // game clock (ms since epoch), starts at the real current time
+
+/* Start with the view centred on the ship */
+globe.rotation.x = clamp(startPos.lat * R, -MAXTILT, MAXTILT);
+globe.rotation.y = -Math.PI / 2 - startPos.lon * R;
+
+/* ---------- Sailing (straight course = great circle) ---------- */
+var tan = new THREE.Vector3(), tmp = new THREE.Vector3();
+
+function tangentToward(from, to, dot, out){
+  out.copy(to).addScaledVector(from, -dot);
+  if(out.lengthSq() < 1e-12){                    // destination straight ahead or exactly opposite
+    out.set(0, 1, 0).cross(from);
+    if(out.lengthSq() < 1e-12) out.set(1, 0, 0);
+  }
+  return out.normalize();
+}
+
+function sail(gameDtMs){
+  var dot = clamp(shipV.dot(dest), -1, 1), ang = Math.acos(dot);
+  var step = SPEED_KMH * (gameDtMs / 3600000) / EARTH_KM;   // radians travelled this tick
+  if(step <= 0) return;
+  if(step >= ang){                                          // arrived: only use the time actually needed
+    gameTime += gameDtMs * (ang / step);
+    shipV.copy(dest); dest = null; save();
+    return;
+  }
+  tangentToward(shipV, dest, dot, tan);
+  shipV.multiplyScalar(Math.cos(step)).addScaledVector(tan, Math.sin(step)).normalize();
+  gameTime += gameDtMs;
+}
+
+function updateLine(){
+  if(!dest){ line.visible = false; return; }
+  var dot = clamp(shipV.dot(dest), -1, 1), ang = Math.acos(dot);
+  tangentToward(shipV, dest, dot, tan);
+  for(var i = 0; i <= LINE_N; i++){
+    var a = ang * i / LINE_N, c = Math.cos(a), s = Math.sin(a);
+    linePos[i * 3]     = (shipV.x * c + tan.x * s) * LINE_R;
+    linePos[i * 3 + 1] = (shipV.y * c + tan.y * s) * LINE_R;
+    linePos[i * 3 + 2] = (shipV.z * c + tan.z * s) * LINE_R;
+  }
+  lineGeo.attributes.position.needsUpdate = true;
+  line.visible = true;
+}
+
+/* ---------- Textures (one per month, follows the game date) ---------- */
+var texWanted = -1, texToken = 0;
+
+function loadMonth(m){
+  var token = ++texToken, file = monthFile(m);
+  new THREE.TextureLoader().load(file, function(t){
+    if(token !== texToken){ t.dispose(); return; }
+    t.generateMipmaps = false;
+    t.minFilter = THREE.LinearFilter;
+    t.anisotropy = ren.capabilities.getMaxAnisotropy();
+    var old = mat.map;
+    mat.map = t; mat.color.set(0xffffff); mat.needsUpdate = true;
+    if(old) old.dispose();
+    document.getElementById('err').textContent = '';
+    cv.style.transition = 'opacity .25s'; cv.style.opacity = 1;
+    kick();
+  }, undefined, function(){
+    if(token !== texToken) return;
+    if(!mat.map){ mat.color.set(0x9fc3d6); cv.style.opacity = 1; }   // no texture at all yet: plain globe
+    document.getElementById('err').textContent = 'Could not load globe texture ' + file + '.';
+    kick();
+  });
+}
+
+function syncTexture(){
+  var m = new Date(gameTime).getMonth();
+  if(m !== texWanted){ texWanted = m; loadMonth(m); }
+}
+
+/* ---------- Overlays: ship, destination marker, clock ---------- */
+var shipEl = document.getElementById('ship');
+var destEl = document.getElementById('dest');
+var clockEl = document.getElementById('clock');
+var statusEl = document.getElementById('status');
+
+function place(el, v){
+  tmp.copy(v).applyMatrix4(globe.matrixWorld);
+  var facing = tmp.x * (cam.position.x - tmp.x) + tmp.y * (cam.position.y - tmp.y) + tmp.z * (cam.position.z - tmp.z);
+  if(facing < 0.02){ el.style.display = 'none'; return; }        // on the far side of the globe
+  tmp.project(cam);
+  el.style.display = 'block';
+  el.style.transform = 'translate(' + ((tmp.x * 0.5 + 0.5) * host.clientWidth) + 'px,' +
+                       ((-tmp.y * 0.5 + 0.5) * host.clientHeight) + 'px) translate(-50%,-50%)';
+}
+
+function overlays(){
+  place(shipEl, shipV);
+  if(dest) place(destEl, dest); else destEl.style.display = 'none';
+
+  var d = new Date(gameTime);
+  clockEl.textContent = d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) +
+                        '  ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  statusEl.textContent = dest
+    ? SPEED_KN + ' kn \u00b7 ' + Math.round(Math.acos(clamp(shipV.dot(dest), -1, 1)) * EARTH_KM).toLocaleString('en-GB') + ' km to go'
+    : 'At anchor \u00b7 click the globe to set a course';
+}
+
 /* ---------- Render loop (only runs while something is moving) ---------- */
-var camZ = DEFZ, dragRot = null, keep = 0, raf = 0;
- 
-function frame(){
+var camZ = DEFZ, dragRot = null, keep = 0, raf = 0, last = 0, lastSave = 0;
+
+function frame(now){
   raf = 0;
   var busy = keep > 0; if(busy) keep--;
- 
+
   if(dragRot){
     var dx = dragRot.y - globe.rotation.y, dy = dragRot.x - globe.rotation.x;
     globe.rotation.y += dx * 0.33;
@@ -76,57 +232,73 @@ function frame(){
       globe.rotation.y = dragRot.y; globe.rotation.x = dragRot.x; dragRot = null;
     } else busy = true;
   }
- 
+
   var dz = camZ - cam.position.z;
   if(Math.abs(dz) > 0.0005){ cam.position.z += dz * 0.15; busy = true; }
- 
+
+  if(dest){                                       // the ship is under way: game time only passes now
+    var dt = clamp(now - last, 0, 100); last = now;
+    sail(dt * TIME_SCALE);
+    if(dest){
+      busy = true;
+      if(now - lastSave > 1000){ save(); lastSave = now; }
+    }
+    updateLine();
+  }
+
+  syncTexture();
   ren.render(scene, cam);
+  overlays();
   if(busy) raf = requestAnimationFrame(frame);
 }
 function kick(){ keep = 2; if(!raf) raf = requestAnimationFrame(frame); }
- 
-/* ---------- Texture (this month's, falling back to the default) ---------- */
-function loadTex(i){
-  i = i || 0;
-  var list = textureList();
-  new THREE.TextureLoader().load(list[i], function(t){
-    t.generateMipmaps = false;
-    t.minFilter = THREE.LinearFilter;
-    t.anisotropy = ren.capabilities.getMaxAnisotropy();
-    mat.map = t; mat.needsUpdate = true;
-    cv.style.transition = 'opacity .25s'; cv.style.opacity = 1;
-    kick();
-  }, undefined, function(){
-    if(i + 1 < list.length) return loadTex(i + 1);
-    mat.color.set(0x9fc3d6); cv.style.opacity = 1; kick();
-    document.getElementById('err').textContent = 'Could not load any globe texture (' + list.join(', ') + ').';
-  });
+
+/* ---------- Click to set course ---------- */
+var ray = new THREE.Raycaster(), ndc = new THREE.Vector2();
+
+function pick(cx, cy){
+  var r = cv.getBoundingClientRect();
+  ndc.set(((cx - r.left) / r.width) * 2 - 1, -((cy - r.top) / r.height) * 2 + 1);
+  cam.updateMatrixWorld(); globe.updateMatrixWorld();
+  ray.setFromCamera(ndc, cam);
+  var hit = ray.intersectObject(globe)[0];
+  return hit ? globe.worldToLocal(hit.point.clone()).normalize() : null;
 }
-loadTex();
- 
-/* ---------- Controls: drag to rotate, pinch / wheel to zoom ---------- */
+
+function setCourse(cx, cy){
+  var v = pick(cx, cy);
+  if(!v) return;                                  // clicked space, not the globe
+  if(shipV.angleTo(v) < 1e-4) return;             // already there (about 0.6 km)
+  if(!dest) last = performance.now();             // starting from anchor: start the clock fresh
+  dest = v;
+  updateLine();
+  kick();
+}
+
+/* ---------- Controls: drag to rotate, pinch / wheel to zoom, tap to sail ---------- */
 var pts = {}, down = null, pinch = null;
- 
+
 function pinchDist(){
   var k = Object.keys(pts), a = pts[k[0]], b = pts[k[1]];
   return Math.hypot(a.x - b.x, a.y - b.y);
 }
- 
+
 cv.addEventListener('pointerdown', function(e){
   cv.setPointerCapture(e.pointerId);
   pts[e.pointerId] = { x: e.clientX, y: e.clientY };
   if(Object.keys(pts).length >= 2){ pinch = { d: pinchDist(), z: camZ }; down = null; return; }
   dragRot = { x: globe.rotation.x, y: globe.rotation.y };
-  down = { lx: e.clientX, ly: e.clientY };
+  down = { lx: e.clientX, ly: e.clientY, sx: e.clientX, sy: e.clientY, t: performance.now(), moved: false };
   cv.style.cursor = 'grabbing';
 });
- 
+
 cv.addEventListener('pointermove', function(e){
   if(pts[e.pointerId]) pts[e.pointerId] = { x: e.clientX, y: e.clientY };
   if(pinch && Object.keys(pts).length >= 2){
     camZ = clampZ(1 + (pinch.z - 1) * pinch.d / pinchDist()); kick(); return;
   }
   if(!down) return;
+  if(Math.hypot(e.clientX - down.sx, e.clientY - down.sy) > 6) down.moved = true;
   var k = 0.0055 * (camZ - 1) / 3.2;   // slower rotation when zoomed in
   if(!dragRot) dragRot = { x: globe.rotation.x, y: globe.rotation.y };
   dragRot.y += (e.clientX - down.lx) * k;
@@ -134,21 +306,29 @@ cv.addEventListener('pointermove', function(e){
   down.lx = e.clientX; down.ly = e.clientY;
   kick();
 });
- 
+
 function release(e){
   delete pts[e.pointerId];
   down = null;
   if(!Object.keys(pts).length) pinch = null;
   cv.style.cursor = 'grab';
 }
-cv.addEventListener('pointerup', release);
+cv.addEventListener('pointerup', function(e){
+  var d = down;
+  release(e);
+  if(d && !d.moved && performance.now() - d.t < 500) setCourse(e.clientX, e.clientY);   // a tap, not a drag
+});
 cv.addEventListener('pointercancel', release);
- 
+
 cv.addEventListener('wheel', function(e){
   e.preventDefault();
   camZ = clampZ(1 + (camZ - 1) * (1 + e.deltaY * 0.001)); kick();
 }, { passive: false });
- 
+
+/* ---------- Saving ---------- */
+window.addEventListener('pagehide', save);
+document.addEventListener('visibilitychange', function(){ if(document.hidden) save(); });
+
 /* ---------- Resize ---------- */
 function size(){
   var w = host.clientWidth, h = host.clientHeight;
@@ -160,4 +340,3 @@ size();
 </script>
 </body>
 </html>
- 
