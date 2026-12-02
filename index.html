@@ -29,6 +29,252 @@ html,body{margin:0;height:100%;background:#04070d;overflow:hidden}
 <div id="hud"><span id="clock"></span><small id="status"></small></div>
 <div id="err"></div>
 
+<!-- Router: runs in a Web Worker. Loads the land mask, plots sea routes with A*. -->
+<script id="router" type="text/js-worker">
+'use strict';
+var W = 3600, H = 1800;                    // grid size, must match bake_land_mask.py (0.1 degree cells)
+var DEG = 180 / H, RAD = Math.PI / 180;
+var DPHI = DEG * RAD, DLAM = 360 / W * RAD;
+var HW = 1.0;                              // heuristic weight (1 = exact shortest path on the grid)
+var SNAP_R = 600;                          // how far (cells) a click on land may snap to the sea
+var LOS_STEP = 0.15 * DEG * RAD;           // sampling step for line-of-sight checks
+
+var mask = null, comp = null, gScore = null, parentArr = null, closed = null;
+var rowCos = new Float64Array(H), costH = new Float64Array(H), costDiag = new Float64Array(H);
+var heapF = new Float64Array(1 << 20), heapN = new Int32Array(1 << 20), heapSize = 0;
+var expanded = 0;
+
+/* ----- grid helpers ----- */
+function cellX(lon){ var x = Math.floor((lon + 180) / DEG); return ((x % W) + W) % W; }
+function cellY(lat){ return Math.max(0, Math.min(H - 1, Math.floor((90 - lat) / DEG))); }
+function latOf(y){ return 90 - (y + 0.5) * DEG; }
+function lonOf(x){ return -180 + (x + 0.5) * DEG; }
+
+/* Neighbour of (x,y) in direction (dx,dy), or -1 if off-grid, land, or squeezing between two land corners */
+function step(x, y, dx, dy){
+  var ny = y + dy; if(ny < 0 || ny >= H) return -1;
+  var nx = x + dx; if(nx < 0) nx += W; else if(nx >= W) nx -= W;
+  var m = ny * W + nx;
+  if(mask[m]) return -1;
+  if(dx && dy && (mask[y * W + nx] || mask[ny * W + x])) return -1;
+  return m;
+}
+
+function setMask(m){
+  mask = m;
+  var N = W * H;
+  if(!gScore){
+    gScore = new Float32Array(N); parentArr = new Int32Array(N); closed = new Uint8Array(N);
+  }
+  for(var y = 0; y < H; y++){
+    var phi = latOf(y) * RAD;
+    rowCos[y] = Math.cos(phi);
+    costH[y] = 2 * Math.asin(rowCos[y] * Math.sin(DLAM / 2));
+  }
+  for(y = 0; y < H - 1; y++){
+    var s1 = Math.sin(DPHI / 2), s2 = Math.sin(DLAM / 2);
+    costDiag[y] = 2 * Math.asin(Math.sqrt(s1 * s1 + rowCos[y] * rowCos[y + 1] * s2 * s2));
+  }
+  labelWater();
+}
+
+/* Label connected bodies of water (same connectivity as A*), so unreachable clicks fail instantly */
+function labelWater(){
+  var N = W * H, q = parentArr, next = 0;
+  comp = new Uint16Array(N);
+  for(var i = 0; i < N; i++){
+    if(mask[i] || comp[i]) continue;
+    var label = next < 65535 ? ++next : 65535;
+    var head = 0, tail = 0; q[tail++] = i; comp[i] = label;
+    while(head < tail){
+      var n = q[head++], x = n % W, y = (n - x) / W;
+      for(var dy = -1; dy <= 1; dy++) for(var dx = -1; dx <= 1; dx++){
+        if(!dx && !dy) continue;
+        var m = step(x, y, dx, dy);
+        if(m >= 0 && !comp[m]){ comp[m] = label; q[tail++] = m; }
+      }
+    }
+  }
+}
+
+/* Nearest water cell to (cx,cy); wantComp = 0 accepts any body of water */
+function nearestWater(cx, cy, wantComp){
+  var best = -1, bestD = Infinity, foundR = -1;
+  for(var r = 0; r <= SNAP_R; r++){
+    if(foundR >= 0 && r > foundR + 1) break;
+    for(var dy = -r; dy <= r; dy++){
+      var y = cy + dy; if(y < 0 || y >= H) continue;
+      var stride = (dy === -r || dy === r) ? 1 : 2 * r || 1;
+      for(var dx = -r; dx <= r; dx += stride){
+        var x = ((cx + dx) % W + W) % W, idx = y * W + x;
+        if(mask[idx] || (wantComp && comp[idx] !== wantComp)) continue;
+        var ex = dx * rowCos[y], d = dy * dy + ex * ex;
+        if(d < bestD){ bestD = d; best = idx; }
+        if(foundR < 0) foundR = r;
+      }
+    }
+  }
+  return best;
+}
+
+/* ----- binary heap (lazy deletion: duplicates are skipped when popped) ----- */
+function push(f, n){
+  if(heapSize === heapF.length){
+    var nf = new Float64Array(heapSize * 2), nn = new Int32Array(heapSize * 2);
+    nf.set(heapF); nn.set(heapN); heapF = nf; heapN = nn;
+  }
+  var i = heapSize++;
+  while(i > 0){
+    var p = (i - 1) >> 1;
+    if(heapF[p] <= f) break;
+    heapF[i] = heapF[p]; heapN[i] = heapN[p]; i = p;
+  }
+  heapF[i] = f; heapN[i] = n;
+}
+function pop(){
+  var last = --heapSize;
+  if(!last) return;
+  var f = heapF[last], n = heapN[last], i = 0;
+  for(;;){
+    var c = 2 * i + 1;
+    if(c >= last) break;
+    if(c + 1 < last && heapF[c + 1] < heapF[c]) c++;
+    if(heapF[c] >= f) break;
+    heapF[i] = heapF[c]; heapN[i] = heapN[c]; i = c;
+  }
+  heapF[i] = f; heapN[i] = n;
+}
+
+/* ----- A* over water cells; edge cost and heuristic are great-circle distances (radians) ----- */
+var gx = 0, gy = 0, cosGoal = 1;
+function h(x, y){
+  var dx = x > gx ? x - gx : gx - x; if(dx > W / 2) dx = W - dx;
+  var sa = Math.sin((y - gy) * DPHI * 0.5), sb = Math.sin(dx * DLAM * 0.5);
+  return 2 * Math.asin(Math.sqrt(Math.min(1, sa * sa + rowCos[y] * cosGoal * sb * sb)));
+}
+
+function astar(start, goal){
+  gScore.fill(Infinity); closed.fill(0); heapSize = 0; expanded = 0;
+  gx = goal % W; gy = (goal - gx) / W; cosGoal = rowCos[gy];
+  gScore[start] = 0; parentArr[start] = -1;
+  push(HW * h(start % W, (start / W) | 0), start);
+  while(heapSize){
+    var n = heapN[0]; pop();
+    if(closed[n]) continue;
+    if(n === goal){
+      var path = [];
+      for(var c = n; c !== -1; c = parentArr[c]) path.push(c);
+      return path.reverse();
+    }
+    closed[n] = 1; expanded++;
+    var x = n % W, y = (n - x) / W, gn = gScore[n];
+    for(var dy = -1; dy <= 1; dy++) for(var dx = -1; dx <= 1; dx++){
+      if(!dx && !dy) continue;
+      var m = step(x, y, dx, dy);
+      if(m < 0 || closed[m]) continue;
+      var cost = dx && dy ? (dy > 0 ? costDiag[y] : costDiag[y - 1]) : (dx ? costH[y] : DPHI);
+      var ng = gn + cost;
+      if(ng < gScore[m]){
+        gScore[m] = ng; parentArr[m] = n;
+        var mx = m % W; push(ng + HW * h(mx, (m - mx) / W), m);
+      }
+    }
+  }
+  return null;
+}
+
+/* ----- smoothing: replace staircase paths with long straight legs that stay on water ----- */
+function clearLeg(a, b){
+  var ax = a % W, ay = (a - ax) / W, bx = b % W, by = (b - bx) / W;
+  var la0 = latOf(ay) * RAD, lo0 = lonOf(ax) * RAD, la1 = latOf(by) * RAD, lo1 = lonOf(bx) * RAD;
+  var x0 = Math.cos(la0) * Math.cos(lo0), y0 = Math.cos(la0) * Math.sin(lo0), z0 = Math.sin(la0);
+  var x1 = Math.cos(la1) * Math.cos(lo1), y1 = Math.cos(la1) * Math.sin(lo1), z1 = Math.sin(la1);
+  var ang = Math.acos(Math.max(-1, Math.min(1, x0 * x1 + y0 * y1 + z0 * z1)));
+  if(ang < 1e-9) return true;
+  if(ang > 3.0) return false;
+  var n = Math.ceil(ang / LOS_STEP), sn = Math.sin(ang);
+  for(var i = 1; i < n; i++){
+    var t = i / n, ka = Math.sin((1 - t) * ang) / sn, kb = Math.sin(t * ang) / sn;
+    var px = ka * x0 + kb * x1, py = ka * y0 + kb * y1, pz = ka * z0 + kb * z1;
+    var lat = Math.asin(Math.max(-1, Math.min(1, pz))) / RAD, lon = Math.atan2(py, px) / RAD;
+    if(mask[cellY(lat) * W + cellX(lon)]) return false;
+  }
+  return true;
+}
+
+function smooth(cells){
+  var out = [], i = 0, last = cells.length - 1;
+  while(i < last){
+    var good = i + 1, bad = -1, stride = 1;           // gallop outward, then binary-search the limit
+    while(good < last){
+      var t = Math.min(last, good + stride);
+      if(clearLeg(cells[i], cells[t])){ good = t; stride *= 2; } else { bad = t; break; }
+    }
+    if(bad >= 0){
+      var lo = good, hi = bad;
+      while(hi - lo > 1){
+        var mid = (lo + hi) >> 1;
+        if(clearLeg(cells[i], cells[mid])) lo = mid; else hi = mid;
+      }
+      good = lo;
+    }
+    out.push(cells[good]); i = good;
+  }
+  return out;
+}
+
+/* ----- public: plot a route from {lat,lon} to {lat,lon} ----- */
+function solve(from, to){
+  if(!mask) return { ok: false, reason: 'Sea charts not loaded' };
+  var s = cellY(from.lat) * W + cellX(from.lon);
+  if(mask[s]) s = nearestWater(s % W, (s / W) | 0, 0);
+  if(s < 0) return { ok: false, reason: 'Ship is not near open water' };
+  var startComp = comp[s];
+
+  var t = cellY(to.lat) * W + cellX(to.lon), clickedWater = !mask[t];
+  if(clickedWater){
+    if(comp[t] !== startComp) return { ok: false, reason: 'No sea route there' };
+  } else {
+    t = nearestWater(t % W, (t / W) | 0, startComp);
+    if(t < 0) return { ok: false, reason: 'No coast found nearby' };
+  }
+
+  var cells = s === t ? [s] : astar(s, t);
+  if(!cells) return { ok: false, reason: 'No sea route there' };
+  var wp = smooth(cells).map(function(c){ return [latOf((c / W) | 0), lonOf(c % W)]; });
+  // Begin with the centre of the start cell: legs are only checked between cell centres, so the first
+  // hop from the ship's exact position stays inside its own cell. The route ends at the destination cell's centre.
+  wp.unshift([latOf((s / W) | 0), lonOf(s % W)]);
+  return { ok: true, path: wp };
+}
+
+/* ----- loading the mask (gzip handled here; also copes with servers that already decompress) ----- */
+async function loadMask(url){
+  var res = await fetch(url);
+  if(!res.ok) throw new Error('HTTP ' + res.status);
+  var buf = await res.arrayBuffer();
+  var b = new Uint8Array(buf);
+  if(b[0] === 0x1f && b[1] === 0x8b){
+    buf = await new Response(new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  }
+  if(buf.byteLength !== W * H) throw new Error('mask is ' + buf.byteLength + ' bytes, expected ' + (W * H));
+  setMask(new Uint8Array(buf));
+}
+
+self.onmessage = function(e){
+  var m = e.data;
+  if(m.type === 'init'){
+    loadMask(m.url).then(
+      function(){ self.postMessage({ type: 'ready' }); },
+      function(err){ self.postMessage({ type: 'error', message: String(err && err.message || err) }); });
+  } else if(m.type === 'plan'){
+    var r = solve(m.from, m.to);
+    r.type = 'route'; r.id = m.id;
+    self.postMessage(r);
+  }
+};
+</script>
+
 <script src="three.min.js"></script>
 <script>
 (function(){
@@ -40,6 +286,7 @@ var MINZ = 1.15, MAXZ = 8, DEFZ = 4.3;     // camera distance limits and start d
 var MAXTILT = 1.55;                        // max latitude tilt (radians)
 var MAXDPR = 2;                            // cap on device pixel ratio
 var TEXTURE_DIR = 'assets/textures/';      // earth_01.avif ... earth_12.avif
+var MASK_URL = 'assets/land_mask.bin.gz';  // made by bake_land_mask.py
 
 var EARTH_KM = 6371;
 var SHIP_START = { lat: 58.6, lon: 20.2 }; // Baltic Sea, east of Gotland
@@ -47,7 +294,7 @@ var SPEED_KN = 20;                         // typical container ship cruising sp
 var SPEED_KMH = SPEED_KN * 1.852;
 var TIME_SCALE = 6 * 3600;                 // 1 real second = 6 game hours (so a day passes every 4 s)
 var SAVE_KEY = 'shipSim.save.v1';
-var LINE_N = 64, LINE_R = 1.003;           // course line resolution and height above the surface
+var LINE_MAX = 8192, LINE_STEP = 0.5 * R, LINE_R = 1.003;   // course line: max points, spacing, height above the surface
 
 /* ---------- Helpers ---------- */
 function clamp(x, lo, hi){ return Math.max(lo, Math.min(hi, x)); }
@@ -85,8 +332,8 @@ var mat = new THREE.MeshBasicMaterial({ color: 0xffffff });
 var globe = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), mat);
 scene.add(globe);
 
-/* Course line (great circle from ship to destination), lives in globe space */
-var linePos = new Float32Array((LINE_N + 1) * 3);
+/* Course line (ship -> waypoints -> destination, as great-circle legs), lives in globe space */
+var linePos = new Float32Array(LINE_MAX * 3);
 var lineGeo = new THREE.BufferGeometry();
 lineGeo.setAttribute('position', new THREE.BufferAttribute(linePos, 3));
 var line = new THREE.Line(lineGeo, new THREE.LineBasicMaterial({ color: 0xffd24a, transparent: true, opacity: 0.85 }));
@@ -94,7 +341,7 @@ line.frustumCulled = false;
 line.visible = false;
 globe.add(line);
 
-/* ---------- Game state: ship position, course, game clock ---------- */
+/* ---------- Game state: ship position, route, game clock ---------- */
 function loadSave(){
   try{
     var s = JSON.parse(localStorage.getItem(SAVE_KEY));
@@ -113,19 +360,61 @@ function save(){
 var saved = loadSave();
 var startPos = saved || SHIP_START;
 var shipV = toVec(startPos.lat, startPos.lon);   // ship position (unit vector)
-var dest = null;                                 // destination (unit vector) or null while at anchor
+var route = [];                                  // waypoints still to sail, in order (unit vectors); empty = at anchor
 var gameTime = saved ? saved.time : Date.now();  // game clock (ms since epoch), starts at the real current time
 
 /* Start with the view centred on the ship */
 globe.rotation.x = clamp(startPos.lat * R, -MAXTILT, MAXTILT);
 globe.rotation.y = -Math.PI / 2 - startPos.lon * R;
 
-/* ---------- Sailing (straight course = great circle) ---------- */
-var tan = new THREE.Vector3(), tmp = new THREE.Vector3();
+/* ---------- Router (Web Worker): sea charts + A* ---------- */
+var chartsState = 'loading';                     // 'loading' | 'ready' | 'error'
+var router = null, planId = 0, planning = false;
+var notice = { text: '', until: 0 };
+
+function setNotice(text, ms){
+  notice.text = text; notice.until = performance.now() + ms;
+  setTimeout(kick, ms + 50);
+}
+
+(function startRouter(){
+  try{
+    var blob = new Blob([document.getElementById('router').textContent], { type: 'text/javascript' });
+    router = new Worker(URL.createObjectURL(blob));
+  }catch(e){
+    chartsState = 'error';
+    document.getElementById('err').textContent = 'Could not start the route planner: ' + e.message;
+    return;
+  }
+  router.onmessage = function(e){
+    var m = e.data;
+    if(m.type === 'ready'){ chartsState = 'ready'; kick(); }
+    else if(m.type === 'error'){
+      chartsState = 'error';
+      document.getElementById('err').textContent = 'Could not load sea charts (' + MASK_URL + '): ' + m.message;
+      kick();
+    }
+    else if(m.type === 'route' && m.id === planId){
+      planning = false;
+      if(m.ok){
+        route = m.path.map(function(p){ return toVec(p[0], p[1]); });
+        updateLine();
+      } else {
+        setNotice(m.reason, 3000);
+      }
+      last = performance.now();
+      kick();
+    }
+  };
+  router.postMessage({ type: 'init', url: new URL(MASK_URL, document.baseURI).href });
+})();
+
+/* ---------- Sailing: follow the route leg by leg (each leg is a great circle) ---------- */
+var tan = new THREE.Vector3(), tmp = new THREE.Vector3(), segA = new THREE.Vector3();
 
 function tangentToward(from, to, dot, out){
   out.copy(to).addScaledVector(from, -dot);
-  if(out.lengthSq() < 1e-12){                    // destination straight ahead or exactly opposite
+  if(out.lengthSq() < 1e-12){                    // target straight ahead or exactly opposite
     out.set(0, 1, 0).cross(from);
     if(out.lengthSq() < 1e-12) out.set(1, 0, 0);
   }
@@ -133,29 +422,47 @@ function tangentToward(from, to, dot, out){
 }
 
 function sail(gameDtMs){
-  var dot = clamp(shipV.dot(dest), -1, 1), ang = Math.acos(dot);
-  var step = SPEED_KMH * (gameDtMs / 3600000) / EARTH_KM;   // radians travelled this tick
-  if(step <= 0) return;
-  if(step >= ang){                                          // arrived: only use the time actually needed
-    gameTime += gameDtMs * (ang / step);
-    shipV.copy(dest); dest = null; save();
-    return;
+  while(gameDtMs > 0 && route.length){
+    var tgt = route[0];
+    var dot = clamp(shipV.dot(tgt), -1, 1), ang = Math.acos(dot);
+    var stepRad = SPEED_KMH * (gameDtMs / 3600000) / EARTH_KM;       // radians we could travel with the time left
+    if(stepRad >= ang){                                              // reach this waypoint, carry the leftover time on
+      var used = gameDtMs * (ang / stepRad);
+      gameTime += used; gameDtMs -= used;
+      shipV.copy(tgt); route.shift();
+      continue;
+    }
+    tangentToward(shipV, tgt, dot, tan);
+    shipV.multiplyScalar(Math.cos(stepRad)).addScaledVector(tan, Math.sin(stepRad)).normalize();
+    gameTime += gameDtMs; gameDtMs = 0;
   }
-  tangentToward(shipV, dest, dot, tan);
-  shipV.multiplyScalar(Math.cos(step)).addScaledVector(tan, Math.sin(step)).normalize();
-  gameTime += gameDtMs;
+  if(!route.length) save();                                          // arrived
+}
+
+function remainingKm(){
+  if(!route.length) return 0;
+  var rad = Math.acos(clamp(shipV.dot(route[0]), -1, 1));
+  for(var k = 1; k < route.length; k++) rad += Math.acos(clamp(route[k - 1].dot(route[k]), -1, 1));
+  return rad * EARTH_KM;
 }
 
 function updateLine(){
-  if(!dest){ line.visible = false; return; }
-  var dot = clamp(shipV.dot(dest), -1, 1), ang = Math.acos(dot);
-  tangentToward(shipV, dest, dot, tan);
-  for(var i = 0; i <= LINE_N; i++){
-    var a = ang * i / LINE_N, c = Math.cos(a), s = Math.sin(a);
-    linePos[i * 3]     = (shipV.x * c + tan.x * s) * LINE_R;
-    linePos[i * 3 + 1] = (shipV.y * c + tan.y * s) * LINE_R;
-    linePos[i * 3 + 2] = (shipV.z * c + tan.z * s) * LINE_R;
+  if(!route.length){ line.visible = false; return; }
+  var n = 0;
+  segA.copy(shipV);
+  for(var k = 0; k < route.length && n < LINE_MAX; k++){
+    var b = route[k], dot = clamp(segA.dot(b), -1, 1), ang = Math.acos(dot);
+    tangentToward(segA, b, dot, tan);
+    var m = Math.max(1, Math.ceil(ang / LINE_STEP));
+    for(var i = k ? 1 : 0; i <= m && n < LINE_MAX; i++, n++){
+      var a = ang * i / m, c = Math.cos(a), s = Math.sin(a);
+      linePos[n * 3]     = (segA.x * c + tan.x * s) * LINE_R;
+      linePos[n * 3 + 1] = (segA.y * c + tan.y * s) * LINE_R;
+      linePos[n * 3 + 2] = (segA.z * c + tan.z * s) * LINE_R;
+    }
+    segA.copy(b);
   }
+  lineGeo.setDrawRange(0, n);
   lineGeo.attributes.position.needsUpdate = true;
   line.visible = true;
 }
@@ -205,16 +512,23 @@ function place(el, v){
                        ((-tmp.y * 0.5 + 0.5) * host.clientHeight) + 'px) translate(-50%,-50%)';
 }
 
+function statusText(){
+  if(chartsState === 'error') return 'Sea charts unavailable';
+  if(chartsState === 'loading') return 'Loading sea charts\u2026';
+  if(planning) return 'Plotting course\u2026';
+  if(performance.now() < notice.until) return notice.text;
+  if(route.length) return SPEED_KN + ' kn \u00b7 ' + Math.round(remainingKm()).toLocaleString('en-GB') + ' km to go';
+  return 'At anchor \u00b7 click the sea to set a course';
+}
+
 function overlays(){
   place(shipEl, shipV);
-  if(dest) place(destEl, dest); else destEl.style.display = 'none';
+  if(route.length) place(destEl, route[route.length - 1]); else destEl.style.display = 'none';
 
   var d = new Date(gameTime);
   clockEl.textContent = d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) +
                         '  ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
-  statusEl.textContent = dest
-    ? SPEED_KN + ' kn \u00b7 ' + Math.round(Math.acos(clamp(shipV.dot(dest), -1, 1)) * EARTH_KM).toLocaleString('en-GB') + ' km to go'
-    : 'At anchor \u00b7 click the globe to set a course';
+  statusEl.textContent = statusText();
 }
 
 /* ---------- Render loop (only runs while something is moving) ---------- */
@@ -236,10 +550,10 @@ function frame(now){
   var dz = camZ - cam.position.z;
   if(Math.abs(dz) > 0.0005){ cam.position.z += dz * 0.15; busy = true; }
 
-  if(dest){                                       // the ship is under way: game time only passes now
+  if(route.length && !planning){                  // under way: game time only passes now (and pauses while a new course is plotted)
     var dt = clamp(now - last, 0, 100); last = now;
     sail(dt * TIME_SCALE);
-    if(dest){
+    if(route.length){
       busy = true;
       if(now - lastSave > 1000){ save(); lastSave = now; }
     }
@@ -268,10 +582,9 @@ function pick(cx, cy){
 function setCourse(cx, cy){
   var v = pick(cx, cy);
   if(!v) return;                                  // clicked space, not the globe
-  if(shipV.angleTo(v) < 1e-4) return;             // already there (about 0.6 km)
-  if(!dest) last = performance.now();             // starting from anchor: start the clock fresh
-  dest = v;
-  updateLine();
+  if(chartsState !== 'ready'){ setNotice('Sea charts are not ready yet', 2500); kick(); return; }
+  planning = true;
+  router.postMessage({ type: 'plan', id: ++planId, from: toLatLon(shipV), to: toLatLon(v) });
   kick();
 }
 
