@@ -20,14 +20,65 @@ html,body{margin:0;height:100%;background:#04070d;overflow:hidden}
   font-variant-numeric:tabular-nums;text-shadow:0 1px 3px rgba(0,0,0,.85);pointer-events:none;
   padding:calc(env(safe-area-inset-top,0px) + 12px) calc(env(safe-area-inset-right,0px) + 16px) 0 0}
 #hud small{display:block;font-weight:400;font-size:.8rem;opacity:.75}
+
+/* Port markers */
+.port i{display:block;width:11px;height:11px;box-sizing:border-box;border-radius:50%;background:#58d3ff;border:2px solid #04070d;box-shadow:0 0 0 1px rgba(88,211,255,.9)}
+.port span{position:absolute;left:15px;top:50%;transform:translateY(-50%);white-space:nowrap;font:600 .72rem system-ui,sans-serif;color:#eef3f6;text-shadow:0 1px 3px rgba(0,0,0,.9)}
+.port.near i{background:#ffd24a;box-shadow:0 0 0 1px #ffd24a,0 0 10px 2px rgba(255,210,74,.7)}
+
+/* Dock button (shown when the ship is in port waters) */
+#dockBtn{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 22px);z-index:10;
+  font:600 .95rem system-ui,sans-serif;color:#1a1300;background:#ffd24a;border:1px solid #ffd24a;border-radius:999px;padding:11px 22px;cursor:pointer;
+  box-shadow:0 6px 20px rgba(0,0,0,.5)}
+#dockBtn:hover{background:#ffe08a}
+#dockBtn[hidden]{display:none}
+
+/* Trading screen */
+.dock{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;
+  padding:calc(env(safe-area-inset-top,0px) + 12px) calc(env(safe-area-inset-right,0px) + 12px) calc(env(safe-area-inset-bottom,0px) + 12px) calc(env(safe-area-inset-left,0px) + 12px);
+  background:rgba(2,5,10,.72);-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
+.dock[hidden]{display:none}
+.panel{position:relative;box-sizing:border-box;width:min(680px,100%);max-height:100%;overflow-y:auto;padding:18px 18px 16px;
+  background:#0c1626;color:#eef3f6;border:1px solid #243752;border-radius:14px;box-shadow:0 20px 60px rgba(0,0,0,.6);
+  font:400 .95rem/1.4 system-ui,sans-serif;outline:none}
+.panel h2{margin:0;padding-right:36px;font-size:1.35rem}
+.panel .sub{opacity:.7;font-size:.85rem}
+.panel .about{margin:.6rem 0 1rem;opacity:.85;font-size:.9rem}
+.panel h3{margin:1.2rem 0 .3rem;font-size:.78rem;letter-spacing:.08em;text-transform:uppercase;opacity:.65}
+.stats{display:flex;gap:6px 22px;flex-wrap:wrap}
+.stats b{display:block;font-size:.7rem;font-weight:600;letter-spacing:.06em;text-transform:uppercase;opacity:.6}
+.stats span{font-weight:600;font-variant-numeric:tabular-nums}
+.neg,.loss{color:#ff8a8a}
+.pos{color:#6ee7a0}
+.bar{height:6px;border-radius:3px;background:#1a2a42;margin:.7rem 0 0;overflow:hidden}
+.bar i{display:block;height:100%;background:#58d3ff}
+.row{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 12px;padding:10px 0;border-top:1px solid #1a2a42}
+.row .name{font-weight:600}
+.row .price{margin-left:4px;font-variant-numeric:tabular-nums}
+.row .info{font-size:.82rem;opacity:.75;font-variant-numeric:tabular-nums}
+.row.dim{opacity:.55}
+.tag{margin-left:6px;padding:1px 7px;border-radius:9px;font-size:.72rem;font-weight:600}
+.tag.good{background:rgba(110,231,160,.16);color:#6ee7a0}
+.tag.meh{background:rgba(255,255,255,.08);color:#c4d0dc}
+.btns{display:flex;gap:6px}
+.panel button{font:600 .85rem system-ui,sans-serif;color:#eef3f6;background:#17304f;border:1px solid #2c4a73;border-radius:9px;padding:8px 12px;min-height:38px;cursor:pointer}
+.panel button:hover:not(:disabled){background:#1f4170}
+.panel button:disabled{opacity:.35;cursor:default}
+.panel .x{position:absolute;top:10px;right:10px;min-height:0;padding:2px 10px;font-size:1.4rem;line-height:1.2;background:transparent;border-color:transparent}
+.panel .msg{min-height:1.4em;margin:1rem 0 .6rem;font-size:.85rem;opacity:.85}
+.panel .go{width:100%;background:#ffd24a;border-color:#ffd24a;color:#1a1300}
+.panel .go:hover:not(:disabled){background:#ffe08a}
 </style>
 </head>
 <body>
 <div id="geo"></div>
 <div id="ship" class="mark">🚢</div>
 <div id="dest" class="mark"></div>
-<div id="hud"><span id="clock"></span><small id="status"></small></div>
+<div id="hud"><span id="clock"></span><small id="status"></small><small id="wallet"></small></div>
 <div id="err"></div>
+
+<button id="dockBtn" hidden></button>
+<div id="dock" class="dock" hidden><div id="dockPanel" class="panel" role="dialog" aria-modal="true" aria-label="Port" tabindex="-1"></div></div>
 
 <!-- Router: runs in a Web Worker. Loads the land mask, plots sea routes with A*. -->
 <script id="router" type="text/js-worker">
@@ -276,6 +327,7 @@ self.onmessage = function(e){
 </script>
 
 <script src="three.min.js"></script>
+<script src="ports.js"></script>
 <script>
 (function(){
 'use strict';
@@ -287,6 +339,9 @@ var MAXTILT = 1.55;                        // max latitude tilt (radians)
 var MAXDPR = 2;                            // cap on device pixel ratio
 var TEXTURE_DIR = 'assets/textures/';      // earth_01.avif ... earth_12.avif
 var MASK_URL = 'assets/land_mask.bin.gz';  // made by bake_land_mask.py
+var START_CASH = 1000000;                  // credits
+var HOLD_T = 2000;                         // cargo hold capacity, tonnes
+var STEPS = [100, 1000];                   // quick-trade button sizes, tonnes
 
 var EARTH_KM = 6371;
 var SHIP_START = { lat: 58.6, lon: 20.2 }; // Baltic Sea, east of Gotland
@@ -301,6 +356,13 @@ function clamp(x, lo, hi){ return Math.max(lo, Math.min(hi, x)); }
 function clampZ(z){ return clamp(z, MINZ, MAXZ); }
 function pad2(n){ return ('0' + n).slice(-2); }
 function monthFile(m){ return TEXTURE_DIR + 'earth_' + pad2(m + 1) + '.avif'; }
+function fmt(n){ return Math.round(n).toLocaleString('en-GB'); }
+function esc(s){ return String(s).replace(/[&<>"']/g, function(c){ return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+function fmtDur(hours){
+  var m = Math.round(hours * 60);
+  if(m < 1) return 'under a minute';
+  return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : '');
+}
 
 /* lat/lon (degrees) <-> unit vector in the globe's own coordinates (matches SphereGeometry's UV layout) */
 function toVec(lat, lon){
@@ -315,6 +377,12 @@ if(!window.THREE){
   document.getElementById('err').textContent = 'three.min.js not found or did not define THREE (use a classic build, e.g. r128).';
   return;
 }
+
+if(!window.PORTS || !window.Ports || !window.GOODS){
+  document.getElementById('err').textContent = 'ports.js not found or did not define PORTS.';
+  return;
+}
+var GOODS = window.GOODS, PORTS = window.PORTS, Ports = window.Ports;
 
 /* ---------- Scene ---------- */
 var host = document.getElementById('geo');
@@ -353,7 +421,10 @@ function loadSave(){
 function save(){
   try{
     var p = toLatLon(shipV);
-    localStorage.setItem(SAVE_KEY, JSON.stringify({ lat: p.lat, lon: p.lon, time: gameTime }));
+    localStorage.setItem(SAVE_KEY, JSON.stringify({
+      lat: p.lat, lon: p.lon, time: gameTime,
+      cash: cash, cargo: cargo, cost: cost, stock: stock, stockTime: stockTime, feePaid: feePaid
+    }));
   }catch(e){}
 }
 
@@ -362,6 +433,28 @@ var startPos = saved || SHIP_START;
 var shipV = toVec(startPos.lat, startPos.lon);   // ship position (unit vector)
 var route = [];                                  // waypoints still to sail, in order (unit vectors); empty = at anchor
 var gameTime = saved ? saved.time : Date.now();  // game clock (ms since epoch), starts at the real current time
+
+/* Economy: cash, cargo (tonnes per good), what that cargo cost us, how much each port has in stock */
+function numMap(src, keyOk){
+  var out = {};
+  if(src && typeof src === 'object') Object.keys(src).forEach(function(k){
+    if(keyOk(k) && Number.isFinite(src[k]) && src[k] >= 0) out[k] = src[k];
+  });
+  return out;
+}
+function goodOk(k){ return !!GOODS[k]; }
+function stockKeyOk(k){ var q = k.split('/'); return !!Ports.byId(q[0]) && !!GOODS[q[1]]; }
+
+var cash = saved && Number.isFinite(saved.cash) ? saved.cash : START_CASH;
+var cargo = numMap(saved && saved.cargo, goodOk);
+var cost = numMap(saved && saved.cost, goodOk);
+var stock = numMap(saved && saved.stock, stockKeyOk);
+var stockTime = saved && Number.isFinite(saved.stockTime) ? saved.stockTime : gameTime;
+var feePaid = saved && typeof saved.feePaid === 'string' && Ports.byId(saved.feePaid) ? saved.feePaid : null;   // port whose fee is paid for this visit
+var docked = null;        // port whose trading screen is open
+var targetPort = null;    // port the current route is heading for
+var planTarget = null;    // port the route being plotted is for
+var dockMsg = '';
 
 /* Start with the view centred on the ship */
 globe.rotation.x = clamp(startPos.lat * R, -MAXTILT, MAXTILT);
@@ -398,6 +491,7 @@ function setNotice(text, ms){
       planning = false;
       if(m.ok){
         route = m.path.map(function(p){ return toVec(p[0], p[1]); });
+        targetPort = planTarget;
         updateLine();
       } else {
         setNotice(m.reason, 3000);
@@ -436,7 +530,6 @@ function sail(gameDtMs){
     shipV.multiplyScalar(Math.cos(stepRad)).addScaledVector(tan, Math.sin(stepRad)).normalize();
     gameTime += gameDtMs; gameDtMs = 0;
   }
-  if(!route.length) save();                                          // arrived
 }
 
 function remainingKm(){
@@ -496,20 +589,42 @@ function syncTexture(){
   if(m !== texWanted){ texWanted = m; loadMonth(m); }
 }
 
-/* ---------- Overlays: ship, destination marker, clock ---------- */
+/* ---------- Overlays: ship, destination marker, port markers, clock ---------- */
 var shipEl = document.getElementById('ship');
 var destEl = document.getElementById('dest');
 var clockEl = document.getElementById('clock');
 var statusEl = document.getElementById('status');
+var walletEl = document.getElementById('wallet');
+var dockBtn = document.getElementById('dockBtn');
 
+/* One marker per port: a dot and a name, at the port's sea approach point */
+var portMarks = PORTS.map(function(p){
+  var el = document.createElement('div');
+  el.className = 'mark port';
+  el.innerHTML = '<i></i><span>' + esc(p.name) + '</span>';
+  document.body.appendChild(el);
+  return { port: p, el: el, v: toVec(p.lat, p.lon), x: 0, y: 0, vis: false };
+});
+
+/* Put an element over a point on the globe. Returns its screen position, or null if it is on the far side. */
 function place(el, v){
   tmp.copy(v).applyMatrix4(globe.matrixWorld);
   var facing = tmp.x * (cam.position.x - tmp.x) + tmp.y * (cam.position.y - tmp.y) + tmp.z * (cam.position.z - tmp.z);
-  if(facing < 0.02){ el.style.display = 'none'; return; }        // on the far side of the globe
+  if(facing < 0.02){ el.style.display = 'none'; return null; }
   tmp.project(cam);
+  var x = (tmp.x * 0.5 + 0.5) * host.clientWidth, y = (-tmp.y * 0.5 + 0.5) * host.clientHeight;
   el.style.display = 'block';
-  el.style.transform = 'translate(' + ((tmp.x * 0.5 + 0.5) * host.clientWidth) + 'px,' +
-                       ((-tmp.y * 0.5 + 0.5) * host.clientHeight) + 'px) translate(-50%,-50%)';
+  el.style.transform = 'translate(' + x + 'px,' + y + 'px) translate(-50%,-50%)';
+  return { x: x, y: y };
+}
+
+function portKm(p){
+  var s = toLatLon(shipV);
+  return Ports.distanceKm(s.lat, s.lon, p.lat, p.lon);
+}
+function portInRange(){                           // the port whose waters the ship is in, or null
+  var s = toLatLon(shipV), n = Ports.nearest(s.lat, s.lon);
+  return n && n.km <= n.port.dockRadiusKm ? n.port : null;
 }
 
 function statusText(){
@@ -517,7 +632,10 @@ function statusText(){
   if(chartsState === 'loading') return 'Loading sea charts\u2026';
   if(planning) return 'Plotting course\u2026';
   if(performance.now() < notice.until) return notice.text;
-  if(route.length) return SPEED_KN + ' kn \u00b7 ' + Math.round(remainingKm()).toLocaleString('en-GB') + ' km to go';
+  if(route.length) return SPEED_KN + ' kn \u00b7 ' + Math.round(remainingKm()).toLocaleString('en-GB') + ' km to go' +
+                          (targetPort ? ' \u00b7 \u2192 ' + targetPort.name : '');
+  var near = portInRange();
+  if(near) return 'Off ' + near.name + ' \u00b7 ready to dock';
   return 'At anchor \u00b7 click the sea to set a course';
 }
 
@@ -525,10 +643,23 @@ function overlays(){
   place(shipEl, shipV);
   if(route.length) place(destEl, route[route.length - 1]); else destEl.style.display = 'none';
 
+  var near = portInRange();
+  portMarks.forEach(function(m){
+    var pt = place(m.el, m.v);
+    m.vis = !!pt;
+    if(pt){ m.x = pt.x; m.y = pt.y; }
+    m.el.classList.toggle('near', m.port === near);
+  });
+
   var d = new Date(gameTime);
   clockEl.textContent = d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) +
                         '  ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
   statusEl.textContent = statusText();
+  walletEl.textContent = fmt(cash) + ' cr \u00b7 hold ' + fmt(holdUsed()) + ' / ' + fmt(HOLD_T) + ' t';
+
+  var canDock = near && !docked && !route.length && !planning;
+  dockBtn.hidden = !canDock;
+  if(canDock) dockBtn.textContent = '\u2693 Dock at ' + near.name;
 }
 
 /* ---------- Render loop (only runs while something is moving) ---------- */
@@ -550,12 +681,18 @@ function frame(now){
   var dz = camZ - cam.position.z;
   if(Math.abs(dz) > 0.0005){ cam.position.z += dz * 0.15; busy = true; }
 
-  if(route.length && !planning){                  // under way: game time only passes now (and pauses while a new course is plotted)
+  if(route.length && !planning && !docked){       // under way: game time only passes now (and pauses while a new course is plotted)
     var dt = clamp(now - last, 0, 100); last = now;
     sail(dt * TIME_SCALE);
     if(route.length){
       busy = true;
       if(now - lastSave > 1000){ save(); lastSave = now; }
+      if(feePaid){                                // left the port's waters: the next visit is a new call
+        var fp = Ports.byId(feePaid);
+        if(fp && portKm(fp) > fp.dockRadiusKm) feePaid = null;
+      }
+    } else {
+      onArrive();
     }
     updateLine();
   }
@@ -579,13 +716,33 @@ function pick(cx, cy){
   return hit ? globe.worldToLocal(hit.point.clone()).normalize() : null;
 }
 
+function requestRoute(to, port){
+  if(chartsState !== 'ready'){ setNotice('Sea charts are not ready yet', 2500); kick(); return; }
+  planning = true; planTarget = port || null;
+  router.postMessage({ type: 'plan', id: ++planId, from: toLatLon(shipV), to: to });
+  kick();
+}
+
+function portAt(cx, cy){                          // the port marker under a tap, if any
+  var best = null, bestD = 24;
+  portMarks.forEach(function(m){
+    if(!m.vis) return;
+    var d = Math.hypot(cx - m.x, cy - m.y);
+    if(d < bestD){ bestD = d; best = m.port; }
+  });
+  return best;
+}
+
 function setCourse(cx, cy){
+  var p = portAt(cx, cy);
+  if(p){
+    if(!route.length && portKm(p) <= p.dockRadiusKm) dock(p);      // already there
+    else requestRoute({ lat: p.lat, lon: p.lon }, p);              // sail there, dock on arrival
+    return;
+  }
   var v = pick(cx, cy);
   if(!v) return;                                  // clicked space, not the globe
-  if(chartsState !== 'ready'){ setNotice('Sea charts are not ready yet', 2500); kick(); return; }
-  planning = true;
-  router.postMessage({ type: 'plan', id: ++planId, from: toLatLon(shipV), to: toLatLon(v) });
-  kick();
+  requestRoute(toLatLon(v), null);
 }
 
 /* ---------- Controls: drag to rotate, pinch / wheel to zoom, tap to sail ---------- */
@@ -637,6 +794,174 @@ cv.addEventListener('wheel', function(e){
   e.preventDefault();
   camZ = clampZ(1 + (camZ - 1) * (1 + e.deltaY * 0.001)); kick();
 }, { passive: false });
+
+/* ---------- Trading ---------- */
+var DAY_MS = 86400000;
+function holdUsed(){ var n = 0; for(var g in cargo) n += cargo[g]; return n; }
+function stockKey(p, good){ return p.id + '/' + good; }
+function stockOf(p, e){ var s = stock[stockKey(p, e.good)]; return s == null ? e.stock : s; }
+function find(list, good){
+  for(var i = 0; i < list.length; i++) if(list[i].good === good) return list[i];
+  return null;
+}
+
+/* Ports restock over game time, up to their maximum */
+function refreshStock(){
+  var days = (gameTime - stockTime) / DAY_MS;
+  if(days <= 0) return;
+  PORTS.forEach(function(p){
+    p.sells.forEach(function(e){
+      stock[stockKey(p, e.good)] = Math.min(e.stock, stockOf(p, e) + e.restockPerDay * days);
+    });
+  });
+  stockTime = gameTime;
+}
+
+/* Buy or sell up to `want` tonnes of a good at the docked port. Loading takes game time. */
+function trade(kind, good, want){
+  var p = docked;
+  if(!p || !GOODS[good]) return;
+  refreshStock();
+  var name = GOODS[good].name.toLowerCase(), n, msg;
+
+  if(kind === 'buy'){
+    var e = find(p.sells, good), buyAt = Ports.buyPrice(p.id, good);
+    if(!e || buyAt == null) return;
+    n = Math.min(want, Math.max(0, HOLD_T - holdUsed()), Math.floor(stockOf(p, e)), Math.floor(cash / buyAt));
+    if(!(n >= 1)) return;
+    cash -= n * buyAt;
+    cargo[good] = (cargo[good] || 0) + n;
+    cost[good] = (cost[good] || 0) + n * buyAt;
+    stock[stockKey(p, good)] = stockOf(p, e) - n;
+    msg = 'Bought ' + fmt(n) + ' t of ' + name + ' for ' + fmt(n * buyAt) + ' cr';
+  } else {
+    var held = cargo[good] || 0, sellAt = Ports.sellPrice(p.id, good);
+    if(sellAt == null) return;
+    n = Math.min(want, held);
+    if(!(n >= 1)) return;
+    var basis = n === held ? (cost[good] || 0) : Math.round((cost[good] || 0) * n / held);
+    var income = n * sellAt, profit = income - basis;
+    cash += income;
+    cargo[good] = held - n;
+    cost[good] = (cost[good] || 0) - basis;
+    if(cargo[good] <= 0){ delete cargo[good]; delete cost[good]; }
+    msg = 'Sold ' + fmt(n) + ' t of ' + name + ' for ' + fmt(income) + ' cr (' + (profit >= 0 ? 'profit ' : 'loss ') + fmt(Math.abs(profit)) + ' cr)';
+  }
+
+  var hours = n / p.loadRate;                     // loading and unloading take time
+  gameTime += hours * 3600000;
+  dockMsg = msg + ' \u00b7 loading took ' + fmtDur(hours);
+  save();
+  renderDock();
+  kick();
+}
+
+/* ---------- Trading screen ---------- */
+var dockEl = document.getElementById('dock');
+var dockPanel = document.getElementById('dockPanel');
+
+function rowHtml(kind, good, price, mult, info, can){
+  var g = GOODS[good], pc = Math.round((mult - 1) * 100);
+  var goodDeal = kind === 'buy' ? pc < 0 : pc > 0;          // cheap to buy, or pays well to sell
+  var sign = kind === 'buy' ? '+' : '\u2212';
+  var off = can < 1 ? ' disabled' : '';
+  var btns = STEPS.map(function(n){
+    return '<button data-act="' + kind + '" data-good="' + good + '" data-n="' + n + '"' + off + '>' + sign + fmt(n) + '</button>';
+  }).join('') + '<button data-act="' + kind + '" data-good="' + good + '" data-n="max"' + off + '>' + (kind === 'buy' ? 'Max' : 'All') + '</button>';
+  return '<div class="row"><div><div><span class="name">' + g.emoji + ' ' + esc(g.name) + '</span>' +
+         '<span class="price">' + fmt(price) + ' cr/t</span>' +
+         '<span class="tag ' + (goodDeal ? 'good' : 'meh') + '">' + (pc > 0 ? '+' : '') + pc + '%</span></div>' +
+         '<div class="info">' + info + '</div></div><div class="btns">' + btns + '</div></div>';
+}
+
+function renderDock(){
+  var p = docked;
+  if(!p) return;
+  refreshStock();
+  var used = holdUsed(), free = Math.max(0, HOLD_T - used);
+  var h = '<button class="x" data-act="close" aria-label="Close">\u00d7</button>' +
+          '<h2>\u2693 ' + esc(p.name) + '</h2>' +
+          '<div class="sub">' + esc(p.country) + ' \u00b7 ' + esc(p.region) + '</div>' +
+          '<p class="about">' + esc(p.about) + '</p>' +
+          '<div class="stats">' +
+            '<div><b>Cash</b><span' + (cash < 0 ? ' class="neg"' : '') + '>' + fmt(cash) + ' cr</span></div>' +
+            '<div><b>Hold</b><span>' + fmt(used) + ' / ' + fmt(HOLD_T) + ' t</span></div>' +
+            '<div><b>Loading speed</b><span>' + fmt(p.loadRate) + ' t/h</span></div>' +
+          '</div>' +
+          '<div class="bar"><i style="width:' + Math.min(100, used / HOLD_T * 100) + '%"></i></div>';
+
+  h += '<h3>Buy</h3>';
+  p.sells.forEach(function(e){
+    var price = Ports.buyPrice(p.id, e.good), avail = Math.floor(stockOf(p, e));
+    h += rowHtml('buy', e.good, price, e.priceMult, 'In stock ' + fmt(avail) + ' t', Math.min(free, avail, Math.floor(cash / price)));
+  });
+
+  h += '<h3>Sell</h3>';
+  p.buys.forEach(function(e){
+    var price = Ports.sellPrice(p.id, e.good), held = cargo[e.good] || 0, info = 'None in hold';
+    if(held > 0){
+      var avg = Math.round((cost[e.good] || 0) / held), diff = price - avg;
+      info = 'In hold ' + fmt(held) + ' t \u00b7 you paid ' + fmt(avg) + '/t \u00b7 <span class="' + (diff >= 0 ? 'pos' : 'loss') + '">' +
+             (diff >= 0 ? '+' : '') + fmt(diff) + '/t</span>';
+    }
+    h += rowHtml('sell', e.good, price, e.priceMult, info, held);
+  });
+  Object.keys(cargo).forEach(function(good){        // cargo this port has no use for
+    if(find(p.buys, good)) return;
+    h += '<div class="row dim"><div><span class="name">' + GOODS[good].emoji + ' ' + esc(GOODS[good].name) + '</span>' +
+         '<div class="info">In hold ' + fmt(cargo[good]) + ' t \u00b7 no demand here</div></div></div>';
+  });
+
+  h += '<div class="msg">' + esc(dockMsg) + '</div><button class="go" data-act="close">Set sail</button>';
+
+  var top = dockPanel.scrollTop;
+  dockPanel.innerHTML = h;
+  dockPanel.scrollTop = top;
+}
+
+function dock(p){
+  planId++; planning = false;                     // drop any course still being plotted
+  docked = p; targetPort = null;
+  refreshStock();
+  dockMsg = '';
+  if(feePaid !== p.id){                           // one port fee per visit
+    cash -= p.portFee; feePaid = p.id;
+    dockMsg = 'Port fee paid: ' + fmt(p.portFee) + ' cr.';
+  }
+  save();
+  renderDock();
+  dockEl.hidden = false;
+  dockPanel.focus();
+  kick();
+}
+
+function undock(){
+  docked = null;
+  dockEl.hidden = true;
+  last = performance.now();
+  kick();
+}
+
+function onArrive(){
+  var p = targetPort;
+  targetPort = null;
+  save();
+  if(p && portKm(p) <= p.dockRadiusKm) dock(p);   // arrived at the port we set out for
+}
+
+dockEl.addEventListener('click', function(e){
+  if(e.target === dockEl){ undock(); return; }    // click on the backdrop
+  var b = e.target.closest ? e.target.closest('button[data-act]') : null;
+  if(!b || b.disabled) return;
+  var act = b.getAttribute('data-act'), n = b.getAttribute('data-n');
+  if(act === 'close') undock();
+  else trade(act, b.getAttribute('data-good'), n === 'max' ? Infinity : +n);
+});
+dockBtn.addEventListener('click', function(){
+  var p = portInRange();
+  if(p) dock(p);
+});
+document.addEventListener('keydown', function(e){ if(e.key === 'Escape' && docked) undock(); });
 
 /* ---------- Saving ---------- */
 window.addEventListener('pagehide', save);
