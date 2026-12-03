@@ -5,11 +5,16 @@
  *   PORTS  - the ports (what each one sells, what each one buys)
  *   Ports  - small helpers: byId, nearest, buyPrice, sellPrice, distanceKm
  *
- * Prices are game credits per tonne, loosely proportional to real value density.
- * A port's price for a good is GOODS[good].basePrice * priceMult.
+ * Money is in euros. GOODS[good].basePrice is euros per tonne, loosely proportional to real value density.
+ * A port's price for a good is basePrice * priceMult per tonne.
+ *
+ * Trading is done in slots: one slot holds SLOT_T tonnes. Stock levels are counted in slots, and
+ * Ports.buyPrice / Ports.sellPrice return the price of one slot.
  */
 (function(){
 'use strict';
+
+var SLOT_T = 100;            // tonnes in one trade slot
 
 /* ---------- Goods ----------
  * category decides which ships can carry it later: 'container' | 'bulk' | 'liquid' */
@@ -30,23 +35,22 @@ var GOODS = {
  * utcOffset    standard time, hours from UTC
  * maxDraftM    deepest ship the port accepts (approximate real values)
  * berths       ships that can load at once (for queues later)
- * loadRate     tonnes loaded or unloaded per hour
- * portFee      credits charged per call
- * bunkerPrice  credits per tonne of ship fuel
+ * portFee      euros charged per visit
+ * bunkerPrice  euros per tonne of ship fuel
  * sells[]      the port sells to the player: priceMult < 1 means cheap, because it is made or shipped out here
- *                stock = most it holds (tonnes), restockPerDay = how fast it refills
+ *                stock = most it holds (slots), restockPerDay = slots it regains per game day
  * buys[]       the port buys from the player: priceMult > 1 means it pays well, because demand is high
  */
 var PORTS = [
   {
     id: 'gdansk', name: 'Gda\u0144sk', country: 'Poland', region: 'Baltic Sea',
     lat: 54.45, lon: 18.75, dockRadiusKm: 25, utcOffset: 1,
-    size: 'medium', maxDraftM: 15, berths: 6, loadRate: 800, portFee: 6000, bunkerPrice: 640,
+    size: 'medium', maxDraftM: 15, berths: 6, portFee: 6000, bunkerPrice: 640,
     about: 'The Baltic\u2019s deep-water gateway. Ships out timber, grain and refined fuel; takes in oil and manufactured goods.',
     sells: [
-      { good: 'timber', priceMult: 0.70, stock: 40000, restockPerDay: 3000 },
-      { good: 'grain',  priceMult: 0.75, stock: 30000, restockPerDay: 2500 },
-      { good: 'fuel',   priceMult: 0.90, stock: 25000, restockPerDay: 2000 }
+      { good: 'timber', priceMult: 0.70, stock: 40, restockPerDay: 3 },
+      { good: 'grain',  priceMult: 0.75, stock: 30, restockPerDay: 2.5 },
+      { good: 'fuel',   priceMult: 0.90, stock: 25, restockPerDay: 2 }
     ],
     buys: [
       { good: 'crude_oil',      priceMult: 1.15 },
@@ -59,12 +63,12 @@ var PORTS = [
   {
     id: 'rotterdam', name: 'Rotterdam', country: 'Netherlands', region: 'North Sea',
     lat: 51.98, lon: 3.95, dockRadiusKm: 25, utcOffset: 1,
-    size: 'mega', maxDraftM: 24, berths: 20, loadRate: 2500, portFee: 15000, bunkerPrice: 610,
+    size: 'mega', maxDraftM: 24, berths: 20, portFee: 15000, bunkerPrice: 610,
     about: 'Europe\u2019s biggest port and its oil and chemicals hub. Cheap fuel and chemicals; hungry for crude, timber and consumer goods.',
     sells: [
-      { good: 'fuel',      priceMult: 0.80, stock: 50000, restockPerDay: 5000 },
-      { good: 'chemicals', priceMult: 0.75, stock: 40000, restockPerDay: 4000 },
-      { good: 'machinery', priceMult: 0.90, stock: 20000, restockPerDay: 1500 }
+      { good: 'fuel',      priceMult: 0.80, stock: 40, restockPerDay: 4 },
+      { good: 'chemicals', priceMult: 0.75, stock: 35, restockPerDay: 3.5 },
+      { good: 'machinery', priceMult: 0.90, stock: 20, restockPerDay: 1.5 }
     ],
     buys: [
       { good: 'crude_oil',      priceMult: 1.20 },
@@ -77,11 +81,11 @@ var PORTS = [
   {
     id: 'jebel_ali', name: 'Dubai (Jebel Ali)', country: 'United Arab Emirates', region: 'Persian Gulf',
     lat: 25.10, lon: 54.95, dockRadiusKm: 25, utcOffset: 4,
-    size: 'large', maxDraftM: 17, berths: 14, loadRate: 1800, portFee: 11000, bunkerPrice: 590,
+    size: 'large', maxDraftM: 17, berths: 14, portFee: 11000, bunkerPrice: 590,
     about: 'The Gulf\u2019s main trade hub. Oil and petrochemicals go out; almost everything else, food and timber included, comes in.',
     sells: [
-      { good: 'crude_oil', priceMult: 0.70, stock: 80000, restockPerDay: 8000 },
-      { good: 'chemicals', priceMult: 0.80, stock: 30000, restockPerDay: 2500 }
+      { good: 'crude_oil', priceMult: 0.70, stock: 40, restockPerDay: 4 },
+      { good: 'chemicals', priceMult: 0.80, stock: 30, restockPerDay: 2.5 }
     ],
     buys: [
       { good: 'grain',          priceMult: 1.30 },
@@ -95,12 +99,12 @@ var PORTS = [
   {
     id: 'singapore', name: 'Singapore', country: 'Singapore', region: 'Strait of Malacca',
     lat: 1.22, lon: 103.80, dockRadiusKm: 25, utcOffset: 8,
-    size: 'mega', maxDraftM: 18, berths: 18, loadRate: 2500, portFee: 14000, bunkerPrice: 600,
+    size: 'mega', maxDraftM: 18, berths: 18, portFee: 14000, bunkerPrice: 600,
     about: 'The world\u2019s busiest transshipment port and bunkering hub. Cheap fuel, chemicals and chips; imports food, timber and crude.',
     sells: [
-      { good: 'fuel',        priceMult: 0.75, stock: 60000, restockPerDay: 6000 },
-      { good: 'chemicals',   priceMult: 0.80, stock: 30000, restockPerDay: 3000 },
-      { good: 'electronics', priceMult: 0.80, stock: 20000, restockPerDay: 1500 }
+      { good: 'fuel',        priceMult: 0.75, stock: 40, restockPerDay: 4 },
+      { good: 'chemicals',   priceMult: 0.80, stock: 30, restockPerDay: 3 },
+      { good: 'electronics', priceMult: 0.80, stock: 20, restockPerDay: 1.5 }
     ],
     buys: [
       { good: 'crude_oil',      priceMult: 1.20 },
@@ -113,12 +117,12 @@ var PORTS = [
   {
     id: 'shanghai', name: 'Shanghai', country: 'China', region: 'East China Sea',
     lat: 30.55, lon: 122.15, dockRadiusKm: 25, utcOffset: 8,
-    size: 'mega', maxDraftM: 16, berths: 22, loadRate: 2800, portFee: 15000, bunkerPrice: 620,
+    size: 'mega', maxDraftM: 16, berths: 22, portFee: 15000, bunkerPrice: 620,
     about: 'The world\u2019s largest container port. Makes consumer goods, electronics and machinery; imports crude, grain, timber and chemicals.',
     sells: [
-      { good: 'consumer_goods', priceMult: 0.70, stock: 60000, restockPerDay: 6000 },
-      { good: 'electronics',    priceMult: 0.75, stock: 30000, restockPerDay: 2500 },
-      { good: 'machinery',      priceMult: 0.80, stock: 30000, restockPerDay: 2500 }
+      { good: 'consumer_goods', priceMult: 0.70, stock: 40, restockPerDay: 4 },
+      { good: 'electronics',    priceMult: 0.75, stock: 30, restockPerDay: 2.5 },
+      { good: 'machinery',      priceMult: 0.80, stock: 30, restockPerDay: 2.5 }
     ],
     buys: [
       { good: 'crude_oil', priceMult: 1.20 },
@@ -159,19 +163,19 @@ function find(list, good){
   return null;
 }
 
-/* Credits per tonne the player pays to buy `good` here, or null if this port doesn't sell it */
+/* Euros the player pays for one slot of `good` here, or null if this port doesn't sell it */
 function buyPrice(portId, good){
   var p = byId(portId), e = p && find(p.sells, good);
-  return e ? Math.round(GOODS[good].basePrice * e.priceMult) : null;
+  return e ? Math.round(GOODS[good].basePrice * e.priceMult) * SLOT_T : null;
 }
 
-/* Credits per tonne the player receives for selling `good` here, or null if this port doesn't buy it */
+/* Euros the player receives for selling one slot of `good` here, or null if this port doesn't buy it */
 function sellPrice(portId, good){
   var p = byId(portId), e = p && find(p.buys, good);
-  return e ? Math.round(GOODS[good].basePrice * e.priceMult) : null;
+  return e ? Math.round(GOODS[good].basePrice * e.priceMult) * SLOT_T : null;
 }
 
 window.GOODS = GOODS;
 window.PORTS = PORTS;
-window.Ports = { byId: byId, nearest: nearest, buyPrice: buyPrice, sellPrice: sellPrice, distanceKm: distanceKm };
+window.Ports = { SLOT_T: SLOT_T, byId: byId, nearest: nearest, buyPrice: buyPrice, sellPrice: sellPrice, distanceKm: distanceKm };
 })();
